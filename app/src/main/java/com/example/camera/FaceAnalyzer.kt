@@ -2,7 +2,6 @@ package com.example.camera
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Matrix
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -13,6 +12,7 @@ import androidx.camera.core.ImageProxy
 import com.google.mediapipe.framework.image.BitmapImageBuilder
 import com.google.mediapipe.tasks.components.containers.NormalizedLandmark
 import com.google.mediapipe.tasks.core.BaseOptions
+import com.google.mediapipe.tasks.vision.core.ImageProcessingOptions
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarkerResult
@@ -156,28 +156,20 @@ class FaceAnalyzer(
             // ---------- 1. 将相机帧转成 Bitmap ----------
             val originalBitmap = image.toBitmap()
 
-            // ---------- 2. 处理旋转 ----------
-            val rotatedBitmap = if (image.imageInfo.rotationDegrees != 0) {
-                val matrix = Matrix().apply {
-                    postRotate(image.imageInfo.rotationDegrees.toFloat())
-                }
-                Bitmap.createBitmap(
-                    originalBitmap, 0, 0,
-                    originalBitmap.width, originalBitmap.height,
-                    matrix, true
-                )
-            } else {
-                originalBitmap
-            }
+            // ---------- 2. 转成 MediaPipe 的 MP Image 格式 ----------
+            val mpImage = BitmapImageBuilder(originalBitmap).build()
 
-            // ---------- 3. 转成 MediaPipe 的 MP Image 格式 ----------
-            val mpImage = BitmapImageBuilder(rotatedBitmap).build()
-
-            // ---------- 4. 异步检测 ----------
-            // 关键修改：将纳秒转换为毫秒
-            // image.imageInfo.timestamp 返回纳秒，MediaPipe 需要毫秒
+            // ---------- 3. 异步检测（使用 ImageProcessingOptions 传递旋转角度） ----------
+            // 优化：不再手动旋转 Bitmap，而是将旋转角度传递给 MediaPipe 处理
+            // 这样每帧只创建 1 个 Bitmap，大幅减少内存分配
             val timestampMs = image.imageInfo.timestamp / 1_000_000
-            landmarker.detectAsync(mpImage, timestampMs)
+            val rotationDegrees = image.imageInfo.rotationDegrees
+
+            val imageProcessingOptions = ImageProcessingOptions.builder()
+                .setRotationDegrees(rotationDegrees)
+                .build()
+
+            landmarker.detectAsync(mpImage, imageProcessingOptions, timestampMs)
 
             // 不在此处回收 Bitmap。
             // 因为 detectAsync 是异步的，MediaPipe 内部会在后台线程处理图像数据。
@@ -250,12 +242,15 @@ class FaceAnalyzer(
         // ---------------- 4. 张嘴逻辑（Blendshape ML 置信度）---------------
         // faceBlendshapes() 返回 Optional<List<List<Category>>>
         // 外层 List: 每张人脸，内层 List<Category>: 52 个表情系数
-        // 索引 25 = "mouthOpen" 置信度 (0~1)
+        // 通过类别名称 "jawOpen" 动态查找，避免硬编码索引
         val blendshapesOpt = result.faceBlendshapes()
         if (blendshapesOpt.isPresent) {
             val categories = blendshapesOpt.get().getOrNull(0)
-            if (categories != null && categories.size > 25) {
-                val mouthConfidence = categories[25].score()
+            if (categories != null) {
+                // 按名称查找张嘴表情系数，更健壮
+                val jawOpenCategory = categories.find { it.categoryName() == "jawOpen" }
+                val mouthConfidence = jawOpenCategory?.score() ?: 0f
+
                 if (mouthConfidence > 0.5f) {
                     if (!isMouthOpened) {
                         isMouthOpened = true

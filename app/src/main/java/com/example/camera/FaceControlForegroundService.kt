@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.os.Build
 import android.os.IBinder
@@ -20,6 +21,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * ============================================================
@@ -55,6 +57,9 @@ class FaceControlForegroundService : LifecycleService() {
     /** 人脸分析器实例，用于释放资源 */
     private var faceAnalyzer: FaceAnalyzer? = null
 
+    /** ImageAnalysis 实例，用于清除分析器 */
+    private var imageAnalysis: ImageAnalysis? = null
+
     /** 屏幕尺寸，用于百分比坐标换算（动态更新） */
     private var screenWidth = 1080
     private var screenHeight = 2400
@@ -70,7 +75,7 @@ class FaceControlForegroundService : LifecycleService() {
 
         // 1. 创建前台服务通知（系统必须，否则 Android 8+ 会崩溃）
         createNotificationChannel()
-        startForeground(NOTIFICATION_ID, createNotification())
+        startForegroundService()
 
         // 2. 启动 CameraX + 人脸检测流水线
         startCamera()
@@ -135,6 +140,37 @@ class FaceControlForegroundService : LifecycleService() {
         manager.createNotificationChannel(channel)
     }
 
+    /**
+     * 启动前台服务（兼容 Android 14+）
+     *
+     * Android 14 (API 34) 要求前台服务必须声明 foregroundServiceType
+     * 需要在 AndroidManifest.xml 中添加:
+     * <service android:name=".FaceControlForegroundService"
+     *          android:foregroundServiceType="camera" />
+     */
+    private fun startForegroundService() {
+        val notification = createNotification()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            // Android 14+ (API 34+)
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            )
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            // Android 10-13 (API 29-33)
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            )
+        } else {
+            // Android 9 及以下 (API 28-)
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
     /** 构建通知内容 */
     private fun createNotification(): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -178,7 +214,7 @@ class FaceControlForegroundService : LifecycleService() {
                 cameraProvider = cameraProviderFuture.get()
 
                 // ----- 图像分析器配置 -----
-                val imageAnalysis = ImageAnalysis.Builder()
+                imageAnalysis = ImageAnalysis.Builder()
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     // 只处理最新帧，处理不过来就丢弃旧的（保证实时性）
                     .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
@@ -198,7 +234,7 @@ class FaceControlForegroundService : LifecycleService() {
                 )
                 faceAnalyzer = analyzer
 
-                imageAnalysis.setAnalyzer(cameraExecutor, analyzer)
+                imageAnalysis?.setAnalyzer(cameraExecutor, analyzer)
 
                 // ----- 选择前置摄像头 -----
                 val cameraSelector = CameraSelector.DEFAULT_FRONT_CAMERA
@@ -233,31 +269,62 @@ class FaceControlForegroundService : LifecycleService() {
 
     /**
      * 统一释放摄像头及线程资源
+     * 注意释放顺序：先清除分析器 → 解绑 CameraX → 关闭线程池
      */
     private fun releaseResources() {
         Log.d(TAG, "releaseResources: 释放资源")
 
-        // 1. 解绑 CameraX
+        // 1. 先清除分析器，阻止新帧提交到线程池
+        try {
+            imageAnalysis?.clearAnalyzer()
+            Log.d(TAG, "已清除 ImageAnalysis 分析器")
+        } catch (e: Exception) {
+            Log.e(TAG, "清除分析器时出错", e)
+        } finally {
+            imageAnalysis = null
+        }
+
+        // 2. 解绑 CameraX
         try {
             cameraProvider?.unbindAll()
+            Log.d(TAG, "已解绑 CameraX")
         } catch (e: Exception) {
             Log.e(TAG, "解绑摄像头时出错", e)
         } finally {
             cameraProvider = null
         }
 
-        // 2. 释放 FaceAnalyzer 资源（防止内存泄漏）
+        // 3. 释放 FaceAnalyzer 资源（防止内存泄漏）
         try {
             faceAnalyzer?.close()
+            Log.d(TAG, "已关闭 FaceAnalyzer")
         } catch (e: Exception) {
             Log.e(TAG, "关闭 FaceAnalyzer 时出错", e)
         } finally {
             faceAnalyzer = null
         }
 
-        // 3. 关闭相机线程
+        // 4. 优雅关闭相机线程池
         if (::cameraExecutor.isInitialized) {
-            cameraExecutor.shutdown()
+            try {
+                // 先停止接受新任务
+                cameraExecutor.shutdown()
+                // 等待已有任务完成（最多等待 2 秒）
+                if (!cameraExecutor.awaitTermination(2, TimeUnit.SECONDS)) {
+                    // 如果超时，强制停止
+                    cameraExecutor.shutdownNow()
+                    Log.w(TAG, "相机线程池强制关闭")
+                } else {
+                    Log.d(TAG, "相机线程池正常关闭")
+                }
+            } catch (e: InterruptedException) {
+                // 如果被中断，强制停止
+                cameraExecutor.shutdownNow()
+                Thread.currentThread().interrupt()
+                Log.w(TAG, "相机线程池关闭被中断")
+            } catch (e: Exception) {
+                Log.e(TAG, "关闭相机线程池时出错", e)
+            }
         }
     }
 

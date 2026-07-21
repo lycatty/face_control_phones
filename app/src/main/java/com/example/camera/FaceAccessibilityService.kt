@@ -25,16 +25,21 @@ class FaceAccessibilityService : AccessibilityService() {
         var instance: FaceAccessibilityService? = null
     }
 
-    // 所有手势状态的变更都通过 mainHandler.post 串行化到主线程执行，避免多线程竞争
-    // （dispatchGesture 本身也要求在主线程调用）
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    // 用 AtomicBoolean 保证「检查 + 设置」的原子性，防止并发调用 start/stop 出现竞态
+    // 用 AtomicBoolean 保证「检查 + 设置」的原子性
     private val isPressing = AtomicBoolean(false)
 
-    // 只在主线程（mainHandler 的任务中）读写，天然线程安全，不需要额外加锁
+    // 新增：标记是否正在结束按压（防止结束过程中被中断）
+    private val isEnding = AtomicBoolean(false)
+
+    // 只在主线程中读写
     @Volatile
     private var currentStroke: GestureDescription.StrokeDescription? = null
+
+    // 保存当前按压位置，用于 continuePress 的后续调用
+    private var currentPressX: Float = 0f
+    private var currentPressY: Float = 0f
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
 
@@ -86,16 +91,20 @@ class FaceAccessibilityService : AccessibilityService() {
 
     // ---------------------- 持续按压 ----------------------
 
-    /**
-     * 开始持续按压。
-     * 用 AtomicBoolean.compareAndSet 保证并发调用时只有一个真正开始，其余直接失败返回，
-     * 避免出现两条按压链路同时跑导致状态错乱。
-     */
     fun startContinuousPress(x: Float, y: Float, callback: GestureCallback? = null) {
+        // 如果正在结束，拒绝新的开始
+        if (isEnding.get()) {
+            callback?.invoke(false, "正在结束当前按压，请稍后重试")
+            return
+        }
+
         if (!isPressing.compareAndSet(false, true)) {
             callback?.invoke(false, "already pressing")
             return
         }
+
+        currentPressX = x
+        currentPressY = y
 
         mainHandler.post {
             try {
@@ -107,8 +116,9 @@ class FaceAccessibilityService : AccessibilityService() {
                 val dispatched = dispatchGesture(gesture, object : GestureResultCallback() {
                     override fun onCompleted(gestureDescription: GestureDescription?) {
                         callback?.invoke(true, null)
-                        if (isPressing.get()) {
-                            continuePress(x, y)
+                        // 只有在仍然按压且没有正在结束的情况下才继续
+                        if (isPressing.get() && !isEnding.get()) {
+                            continuePress(currentPressX, currentPressY)
                         }
                     }
 
@@ -130,10 +140,18 @@ class FaceAccessibilityService : AccessibilityService() {
         }
     }
 
-    // 续期按压，只会在主线程中被调用（mainHandler 内部触发），天然串行，不需要额外加锁
     private fun continuePress(x: Float, y: Float) {
-        if (!isPressing.get()) return
-        val stroke = currentStroke ?: return
+        // 安全检查：如果不是按压状态或正在结束，直接返回
+        if (!isPressing.get() || isEnding.get()) {
+            return
+        }
+
+        val stroke = currentStroke
+        if (stroke == null) {
+            // 如果 stroke 为 null，可能发生了异常，重置状态
+            resetPressState()
+            return
+        }
 
         try {
             val path = Path().apply { moveTo(x, y) }
@@ -144,7 +162,10 @@ class FaceAccessibilityService : AccessibilityService() {
             val dispatched = dispatchGesture(gesture, object : GestureResultCallback() {
                 override fun onCompleted(gestureDescription: GestureDescription?) {
                     mainHandler.postDelayed({
-                        if (isPressing.get()) continuePress(x, y)
+                        // 再次安全检查
+                        if (isPressing.get() && !isEnding.get() && currentStroke != null) {
+                            continuePress(currentPressX, currentPressY)
+                        }
                     }, 10)
                 }
 
@@ -156,39 +177,91 @@ class FaceAccessibilityService : AccessibilityService() {
             if (!dispatched) {
                 resetPressState()
             }
+        } catch (e: IllegalStateException) {
+            // 如果抛出 IllegalStateException，说明父 Stroke 未完成
+            // 安全处理：延迟重试或重置状态
+            Log.w(TAG, "continuePress: 父 Stroke 未完成，等待重试", e)
+            mainHandler.postDelayed({
+                if (isPressing.get() && !isEnding.get()) {
+                    continuePress(currentPressX, currentPressY)
+                }
+            }, 50)
         } catch (e: Exception) {
             Log.e(TAG, "continuePress failed", e)
             resetPressState()
         }
     }
 
-    /**
-     * 停止持续按压
-     */
     fun stopContinuousPress(x: Float, y: Float, callback: GestureCallback? = null) {
-        // 本来就没在按压，直接幂等返回成功
-        if (!isPressing.compareAndSet(true, false)) {
+        // 设置结束标志，阻止新的 continuePress
+        if (!isEnding.compareAndSet(false, true)) {
+            // 如果已经在结束中，直接返回成功
+            callback?.invoke(true, null)
+            return
+        }
+
+        // 本来就没在按压，直接重置结束标志并返回
+        if (!isPressing.get()) {
+            isEnding.set(false)
             callback?.invoke(true, null)
             return
         }
 
         mainHandler.post {
             val stroke = currentStroke
-            currentStroke = null
 
+            // 如果 stroke 为 null 或者已经被结束，直接清理状态
             if (stroke == null) {
-                callback?.invoke(false, "no active stroke")
+                Log.w(TAG, "stopContinuousPress: stroke is null")
+                resetPressState()
+                isEnding.set(false)
+                callback?.invoke(true, null)
                 return@post
             }
 
             try {
                 val path = Path().apply { moveTo(x, y) }
                 val lastStroke = stroke.continueStroke(path, 0, 100, false)
+                currentStroke = lastStroke
+
                 val gesture = GestureDescription.Builder().addStroke(lastStroke).build()
-                dispatchGestureWithCallback(gesture, callback)
+
+                val dispatched = dispatchGesture(gesture, object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        callback?.invoke(true, null)
+                        resetPressState()
+                        isEnding.set(false)
+                    }
+
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        callback?.invoke(false, "gesture cancelled")
+                        resetPressState()
+                        isEnding.set(false)
+                    }
+                }, null)
+
+                if (!dispatched) {
+                    callback?.invoke(false, "dispatchGesture returned false")
+                    resetPressState()
+                    isEnding.set(false)
+                }
+            } catch (e: IllegalStateException) {
+                // 如果父 Stroke 未完成，等待完成后自动停止
+                Log.w(TAG, "stopContinuousPress: 父 Stroke 未完成，等待自动停止", e)
+                // 延迟重试
+                mainHandler.postDelayed({
+                    if (isPressing.get()) {
+                        stopContinuousPress(x, y, callback)
+                    } else {
+                        callback?.invoke(true, null)
+                        isEnding.set(false)
+                    }
+                }, 100)
             } catch (e: Exception) {
                 Log.e(TAG, "stopContinuousPress failed", e)
                 callback?.invoke(false, e.message)
+                resetPressState()
+                isEnding.set(false)
             }
         }
     }
@@ -196,6 +269,7 @@ class FaceAccessibilityService : AccessibilityService() {
     private fun resetPressState() {
         isPressing.set(false)
         currentStroke = null
+        // 注意：不要在这里重置 isEnding，由 stopContinuousPress 负责重置
     }
 
     // ---------------------- 公共分发逻辑 ----------------------
@@ -231,16 +305,10 @@ class FaceAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    /**
-     * 统一清理逻辑：
-     * 1. 移除所有未执行的 Handler 任务（尤其是 continuePress 的 postDelayed 循环），
-     *    防止持有旧的 x、y、stroke 闭包引用，造成内存泄漏或在错误时机执行手势。
-     * 2. 复位按压状态。
-     * 3. 清空静态引用，避免外部持有已失效的 Service 实例。
-     */
     private fun cleanup() {
         mainHandler.removeCallbacksAndMessages(null)
         isPressing.set(false)
+        isEnding.set(false)
         currentStroke = null
         instance = null
     }

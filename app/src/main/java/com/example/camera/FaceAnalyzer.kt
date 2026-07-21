@@ -19,6 +19,27 @@ import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarkerResult
 import kotlin.math.pow
 import kotlin.math.sqrt
 
+/**
+ * ============================================================
+ * 人脸动作识别引擎 — 本 App 的核心算法模块
+ *
+ * 职责：
+ *   1. 加载 MediaPipe FaceLandmarker 模型（face_landmarker.task）
+ *   2. 接收 CameraX 的每一帧图像
+ *   3. 用 468 个面部关键点检测：眨眼、扭头、点头、张嘴
+ *   4. 将识别结果通过 onActionDetected 回调通知出去
+ *
+ * 检测的 7 种动作：
+ *   BLINK         → 单次生理性眨眼（可参与双眨眼判定）
+ *   DOUBLE_BLINK  → 双眨眼（100~569ms 内两次眨眼）
+ *   LONG_BLINK    → 主动长闭眼（350~600ms）
+ *   SHAKE_LEFT    → 向左扭头
+ *   SHAKE_RIGHT   → 向右扭头
+ *   NOD           → 点头（低头）
+ *   MOUTH_OPEN    → 张嘴
+ *   MOUTH_CLOSE   → 闭嘴
+ * ============================================================
+ */
 class FaceAnalyzer(
     context: Context,
     private val onActionDetected: (FaceAction) -> Unit,
@@ -44,6 +65,9 @@ class FaceAnalyzer(
 
         // ------- 摇头动作节流 -------
         private const val SHAKE_LOCK_DURATION_MS = 1000L
+
+        // ------- 人脸丢失超时重置 -------
+        private const val FACE_LOST_TIMEOUT_MS = 2000L
     }
 
     /**
@@ -51,10 +75,10 @@ class FaceAnalyzer(
      */
     data class Thresholds(
         var earClose: Float = 0.2f,          // 眼睛闭合的 EAR 阈值
-        var shakeLeftRatio: Float = 0.75f,   // 摇头（向一侧）阈值
-        var shakeRightRatio: Float = 0.25f,  // 摇头（向另一侧）阈值
+        var shakeLeftRatio: Float = 0.75f,   // 摇头（向左侧）阈值
+        var shakeRightRatio: Float = 0.25f,  // 摇头（向右侧）阈值
         var nodRatio: Float = 0.6f,          // 点头阈值
-        var mouthOpenMar: Float = 0.5f       // 张嘴 MAR 阈值
+        var mouthOpenMar: Float = 0.5f       // 张嘴 MAR 阈值（备用，优先使用 Blendshape）
     )
 
     @Volatile
@@ -65,7 +89,10 @@ class FaceAnalyzer(
         thresholds = newThresholds
     }
 
+    // ---------- MediaPipe 人脸关键点检测器 ----------
     private var faceLandmarker: FaceLandmarker? = null
+
+    // ---------- 线程和状态 ----------
     private val mainHandler = Handler(Looper.getMainLooper())
 
     // -------- 眨眼状态 --------
@@ -80,6 +107,9 @@ class FaceAnalyzer(
     // -------- 其他动作状态 --------
     private var isShakeLocked = false
     private var isMouthOpened = false
+
+    // -------- 人脸跟踪状态 --------
+    private var lastFaceDetectedTime: Long = 0L
 
     // 用于禁用眨眼的延迟任务，方便统一清理
     private val enableBlinkRunnable = Runnable { isBlinkControlEnabled = true }
@@ -99,6 +129,7 @@ class FaceAnalyzer(
                 .setBaseOptions(baseOptions)
                 .setRunningMode(RunningMode.LIVE_STREAM)
                 .setResultListener { result, _ -> processResult(result) }
+                .setOutputFaceBlendshapes(true)   // 输出 ML 表情系数，比几何计算更鲁棒
                 .build()
 
             faceLandmarker = FaceLandmarker.createFromOptions(context, options)
@@ -110,6 +141,9 @@ class FaceAnalyzer(
         }
     }
 
+    // ============================================================
+    // CameraX 分析器接口 — 每来一帧就调用一次
+    // ============================================================
     @OptIn(ExperimentalGetImage::class)
     override fun analyze(image: ImageProxy) {
         val landmarker = faceLandmarker
@@ -119,8 +153,10 @@ class FaceAnalyzer(
         }
 
         try {
+            // ---------- 1. 将相机帧转成 Bitmap ----------
             val originalBitmap = image.toBitmap()
 
+            // ---------- 2. 处理旋转 ----------
             val rotatedBitmap = if (image.imageInfo.rotationDegrees != 0) {
                 val matrix = Matrix().apply {
                     postRotate(image.imageInfo.rotationDegrees.toFloat())
@@ -134,8 +170,10 @@ class FaceAnalyzer(
                 originalBitmap
             }
 
+            // ---------- 3. 转成 MediaPipe 的 MP Image 格式 ----------
             val mpImage = BitmapImageBuilder(rotatedBitmap).build()
 
+            // ---------- 4. 异步检测 ----------
             // 关键修改：将纳秒转换为毫秒
             // image.imageInfo.timestamp 返回纳秒，MediaPipe 需要毫秒
             val timestampMs = image.imageInfo.timestamp / 1_000_000
@@ -153,11 +191,27 @@ class FaceAnalyzer(
         }
     }
 
+    // ============================================================
+    // MediaPipe 检测结果处理器 — 每帧检测完成后回调
+    // ============================================================
     private fun processResult(result: FaceLandmarkerResult) {
         if (isReleased) return
 
         val landmarksList = result.faceLandmarks()
-        if (landmarksList.isNullOrEmpty()) return
+        if (landmarksList.isNullOrEmpty()) {
+            // 超过 2 秒没检测到人脸 → 重置所有状态，防止回到画面时误触发
+            if (System.currentTimeMillis() - lastFaceDetectedTime > FACE_LOST_TIMEOUT_MS) {
+                isEyesClosed = false
+                isMouthOpened = false
+                isShakeLocked = false
+                lastPhysioBlinkTimestamp = 0L
+                lastFaceDetectedTime = System.currentTimeMillis()
+            }
+            return
+        }
+        lastFaceDetectedTime = System.currentTimeMillis()
+
+        // 只处理第一张人脸（单用户场景）
         val landmarks = landmarksList[0]
         val th = thresholds
 
@@ -193,28 +247,33 @@ class FaceAnalyzer(
             }
         }
 
-        // ---------------- 4. 张嘴逻辑 ----------------
-        val upperLip = landmarks[13]
-        val lowerLip = landmarks[14]
-        val leftMouth = landmarks[78]
-        val rightMouth = landmarks[308]
-        val mouthHeight = dist(upperLip, lowerLip)
-        val mouthWidth = dist(leftMouth, rightMouth)
-        if (mouthWidth > 0) {
-            val mar = mouthHeight / mouthWidth
-            if (mar > th.mouthOpenMar) {
-                if (!isMouthOpened) {
-                    isMouthOpened = true
-                    dispatchNonBlinkAction(FaceAction.MOUTH_OPEN)
-                }
-            } else {
-                if (isMouthOpened) {
-                    isMouthOpened = false
-                    dispatchNonBlinkAction(FaceAction.MOUTH_CLOSE)
+        // ---------------- 4. 张嘴逻辑（Blendshape ML 置信度）---------------
+        // faceBlendshapes() 返回 Optional<List<List<Category>>>
+        // 外层 List: 每张人脸，内层 List<Category>: 52 个表情系数
+        // 索引 25 = "mouthOpen" 置信度 (0~1)
+        val blendshapesOpt = result.faceBlendshapes()
+        if (blendshapesOpt.isPresent) {
+            val categories = blendshapesOpt.get().getOrNull(0)
+            if (categories != null && categories.size > 25) {
+                val mouthConfidence = categories[25].score()
+                if (mouthConfidence > 0.5f) {
+                    if (!isMouthOpened) {
+                        isMouthOpened = true
+                        dispatchNonBlinkAction(FaceAction.MOUTH_OPEN)
+                    }
+                } else {
+                    if (isMouthOpened) {
+                        isMouthOpened = false
+                        dispatchNonBlinkAction(FaceAction.MOUTH_CLOSE)
+                    }
                 }
             }
         }
     }
+
+    // ============================================================
+    // 眨眼状态机
+    // ============================================================
 
     /**
      * 眨眼状态机：
@@ -279,11 +338,14 @@ class FaceAnalyzer(
         }
     }
 
+    // ============================================================
+    // 动作触发辅助方法
+    // ============================================================
+
     private fun triggerShake(action: FaceAction) {
         if (isShakeLocked) return
         isShakeLocked = true
         dispatchNonBlinkAction(action)
-        // 使用成员 Handler，避免每次 new
         mainHandler.postDelayed(unlockShakeRunnable, SHAKE_LOCK_DURATION_MS)
     }
 
@@ -306,6 +368,18 @@ class FaceAnalyzer(
         mainHandler.postDelayed(enableBlinkRunnable, BLINK_DISABLE_DURATION_MS)
     }
 
+    // ============================================================
+    // 几何计算工具方法
+    // ============================================================
+
+    /**
+     * 计算 Eye Aspect Ratio (EAR)
+     * 用于判断眼睛开合状态，值越小表示眼睛闭合程度越高
+     *
+     * 公式：(dist(p2,p6) + dist(p3,p5)) / (2 * dist(p1,p4))
+     *   p1/p4 → 眼睛左右眼角
+     *   p2-p6、p3-p5 → 上下眼睑对应点
+     */
     private fun calculateEAR(
         l: List<NormalizedLandmark>,
         p1: Int, p2: Int, p3: Int, p4: Int, p5: Int, p6: Int
@@ -316,8 +390,15 @@ class FaceAnalyzer(
         return if (h == 0f) 0f else (v1 + v2) / (2f * h)
     }
 
+    /**
+     * 计算两个关键点之间的欧氏距离
+     */
     private fun dist(a: NormalizedLandmark, b: NormalizedLandmark): Float =
         sqrt((a.x() - b.x()).toDouble().pow(2.0) + (a.y() - b.y()).toDouble().pow(2.0)).toFloat()
+
+    // ============================================================
+    // 资源释放
+    // ============================================================
 
     /**
      * 释放资源。上层（Service.onDestroy）必须调用，否则 FaceLandmarker
@@ -334,6 +415,10 @@ class FaceAnalyzer(
             faceLandmarker = null
         }
     }
+
+    // ============================================================
+    // 动作枚举
+    // ============================================================
 
     enum class FaceAction {
         BLINK,          // 单次生理性眨眼（可选使用）

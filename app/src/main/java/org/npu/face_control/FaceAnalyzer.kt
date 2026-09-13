@@ -36,6 +36,11 @@ import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarkerResult
  *   NOD           → 点头（低头）
  *   MOUTH_OPEN    → 张嘴
  *   MOUTH_CLOSE   → 闭嘴
+ *
+ * 摇头（左右扭头）采用「死区 / 识别区 / 误差区」三区模型：
+ * 正对镜头附近的小范围为死区，其外较宽的区间为识别区，
+ * 偏转过大、关键点已不可靠的最外侧区间为误差区（不判定为摇头）。
+ * 区域比例与推导过程见 FaceMath 顶部注释。
  * ============================================================
  */
 class FaceAnalyzer(
@@ -61,6 +66,14 @@ class FaceAnalyzer(
         // ------- 其他动作后眨眼禁用时长 -------
         private const val BLINK_DISABLE_DURATION_MS = 1000L
 
+        // ------- 摇头（左右扭头）三区模型默认参数 -------
+        // 由 MediaPipe 规范人脸 3D 模型推导（详见 FaceMath 顶部注释）：
+        //   死区 ±0.04 ≈ 正对镜头 ±5° 以内
+        //   误差区起点 ±0.32 ≈ 转头超过 ±35°，此时脸部外轮廓关键点不可靠
+        const val DEFAULT_SHAKE_CENTER_RATIO = 0.5f
+        const val DEFAULT_SHAKE_DEAD_ZONE_HALF_WIDTH = 0.04f
+        const val DEFAULT_SHAKE_ERROR_ZONE_HALF_WIDTH = 0.32f
+
         // ------- 摇头动作节流 -------
         private const val SHAKE_LOCK_DURATION_MS = 1000L
 
@@ -73,11 +86,27 @@ class FaceAnalyzer(
      */
     data class Thresholds(
         var earClose: Float = 0.2f,          // 眼睛闭合的 EAR 阈值
-        var shakeLeftRatio: Float = 0.75f,   // 摇头（向左侧）阈值
-        var shakeRightRatio: Float = 0.25f,  // 摇头（向右侧）阈值
+
+        // ------- 摇头三区模型（默认比例：死区 8%，识别区 56%，误差区 36%）-------
+        /** 正对镜头时鼻子位置的基准比例，人脸左右对称时约为 0.5 */
+        var shakeCenterRatio: Float = DEFAULT_SHAKE_CENTER_RATIO,
+        /** 死区半宽：基准值附近 ±该范围内不判定为摇头，用于抑制关键点抖动 */
+        var shakeDeadZoneHalfWidth: Float = DEFAULT_SHAKE_DEAD_ZONE_HALF_WIDTH,
+        /** 误差区起点：偏离基准超过该值即视为关键点不可靠，不判定为摇头 */
+        var shakeErrorZoneHalfWidth: Float = DEFAULT_SHAKE_ERROR_ZONE_HALF_WIDTH,
+
         var nodRatio: Float = 0.6f,          // 点头阈值
         var mouthOpenMar: Float = 0.5f       // 张嘴 MAR 阈值
-    )
+    ) {
+        /** 左转头识别区左端（ratio ≥ 该值才算左转头） */
+        val shakeLeftZoneStart: Float get() = shakeCenterRatio + shakeDeadZoneHalfWidth
+        /** 左转头识别区右端（超过即进入误差区） */
+        val shakeLeftZoneEnd: Float get() = shakeCenterRatio + shakeErrorZoneHalfWidth
+        /** 右转头识别区右端（ratio ≤ 该值才算右转头） */
+        val shakeRightZoneEnd: Float get() = shakeCenterRatio - shakeDeadZoneHalfWidth
+        /** 右转头识别区左端（低于该值即进入误差区） */
+        val shakeRightZoneStart: Float get() = shakeCenterRatio - shakeErrorZoneHalfWidth
+    }
 
     @Volatile
     var thresholds: Thresholds = Thresholds()
@@ -218,18 +247,28 @@ class FaceAnalyzer(
         val avgEar = (leftEar + rightEar) / 2f
         handleBlink(avgEar < th.earClose)
 
-        // ---------------- 2. 摇头逻辑 ----------------
+        // ---------------- 2. 摇头逻辑（死区 / 识别区 / 误差区 三区模型）----------------
+        // ratio ≈ 0.5 为正对镜头；越接近 0 或 1 表示头向一侧偏转越多。
         val nose = landmarks[1]
         val rightFaceEdge = landmarks[234]
         val leftFaceEdge = landmarks[454]
-        val faceWidth = (leftFaceEdge.x() - rightFaceEdge.x())
-        if (faceWidth > 0) {
-            val ratio = (nose.x() - rightFaceEdge.x()) / faceWidth
-            if (ratio > th.shakeLeftRatio) {
-                triggerShake(FaceAction.SHAKE_LEFT)
-            } else if (ratio < th.shakeRightRatio) {
-                triggerShake(FaceAction.SHAKE_RIGHT)
-            }
+        val ratio = FaceMath.headTurnRatio(nose.x(), rightFaceEdge.x(), leftFaceEdge.x())
+        when (
+            FaceMath.classifyHeadTurn(
+                ratio = ratio,
+                centerRatio = th.shakeCenterRatio,
+                deadZoneHalfWidth = th.shakeDeadZoneHalfWidth,
+                errorZoneHalfWidth = th.shakeErrorZoneHalfWidth
+            )
+        ) {
+            // 识别区：较宽的区间，判定为摇头
+            FaceMath.HeadTurnZone.TURN_LEFT -> triggerShake(FaceAction.SHAKE_LEFT)
+            FaceMath.HeadTurnZone.TURN_RIGHT -> triggerShake(FaceAction.SHAKE_RIGHT)
+
+            // 死区：正对镜头附近的抖动，不触发
+            // 误差区：偏转过大导致关键点不可靠，同样不触发
+            FaceMath.HeadTurnZone.DEAD_ZONE,
+            FaceMath.HeadTurnZone.ERROR_ZONE -> Unit
         }
 
         // ---------------- 3. 点头逻辑 ----------------

@@ -92,6 +92,9 @@ class FaceControlForegroundService : LifecycleService() {
     /** 人脸分析器实例，用于释放资源 */
     private var faceAnalyzer: FaceAnalyzer? = null
 
+    /** 灵敏度配置（摇头死区 / 误差区等），来自「设置」页的 SharedPreferences */
+    private val sensitivityConfig: SensitivityConfig by lazy { SensitivityConfig(this) }
+
     /** 屏幕尺寸，用于百分比坐标换算（动态更新） */
     private var screenWidth = 1080
     private var screenHeight = 2400
@@ -233,6 +236,9 @@ class FaceControlForegroundService : LifecycleService() {
                         handleCameraFailure()
                     }
                 )
+                // 应用「设置」页保存的阈值（含摇头三区参数），未保存过则使用默认比例
+                analyzer.updateThresholds(sensitivityConfig.loadThresholds())
+
                 faceAnalyzer = analyzer
                 imageAnalysis.setAnalyzer(cameraExecutor, analyzer)
 

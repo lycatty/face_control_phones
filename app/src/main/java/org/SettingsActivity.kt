@@ -4,6 +4,8 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -33,16 +35,21 @@ fun SettingsScreen(
 ) {
     // 使用 mutableState 来让 UI 随滑块变化而更新
     var earThreshold by remember { mutableStateOf(config.earThreshold) }
-    var shakeThreshold by remember { mutableStateOf(config.shakeThreshold) }
+    var shakeDeadZone by remember { mutableStateOf(config.shakeDeadZoneHalfWidth) }
+    var shakeErrorZone by remember { mutableStateOf(config.shakeErrorZoneHalfWidth) }
     var nodThreshold by remember { mutableStateOf(config.nodThreshold) }
     var marThreshold by remember { mutableStateOf(config.marThreshold) }
+
+    // 统一两位小数的显示格式
+    fun fmt(value: Float): String = String.format("%.2f", value)
 
     // 保存按钮点击时，将当前 UI 的值保存到 SharedPreferences
     fun saveAndApply() {
         val thresholds = FaceAnalyzer.Thresholds(
             earClose = earThreshold,
-            shakeLeftRatio = shakeThreshold,
-            shakeRightRatio = 1 - shakeThreshold,
+            shakeCenterRatio = config.shakeCenterRatio,
+            shakeDeadZoneHalfWidth = shakeDeadZone,
+            shakeErrorZoneHalfWidth = shakeErrorZone,
             nodRatio = nodThreshold,
             mouthOpenMar = marThreshold
         )
@@ -56,6 +63,7 @@ fun SettingsScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(16.dp)
     ) {
         Text("灵敏度设置", style = MaterialTheme.typography.headlineSmall)
@@ -91,13 +99,47 @@ fun SettingsScreen(
         )
         Spacer(modifier = Modifier.height(16.dp))
 
-        // 摇头灵敏度
-        Text("摇头灵敏度: ${String.format("%.2f", shakeThreshold)}")
+        // ---------------- 摇头识别：死区 / 识别区 / 误差区 ----------------
+        Text("摇头死区半宽: ±${String.format("%.2f", shakeDeadZone)}")
         Slider(
-            value = shakeThreshold,
-            onValueChange = { shakeThreshold = it },
-            valueRange = 0.5f..0.9f,
+            value = shakeDeadZone,
+            onValueChange = { shakeDeadZone = it },
+            // 0.02 / 0.04(默认) / 0.06 / 0.08 / 0.10 / 0.12
+            valueRange = 0.02f..0.12f,
             steps = 4
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Text("摇头误差区起点: ±${String.format("%.2f", shakeErrorZone)}")
+        Slider(
+            value = shakeErrorZone,
+            onValueChange = { shakeErrorZone = it },
+            // 0.20 / 0.24 / 0.28 / 0.32(默认) / 0.36 / 0.40 / 0.44
+            valueRange = 0.20f..0.44f,
+            steps = 5
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // 当前三区在 ratio 轴上的分布（0 = 极端右转头，0.5 = 正对镜头，1 = 极端左转头）
+        val center = config.shakeCenterRatio
+        val deadFar = (center + shakeDeadZone).coerceAtMost(1f)   // 死区左边界
+        val deadNear = (center - shakeDeadZone).coerceAtLeast(0f) // 死区右边界
+        val errorFar = (center + shakeErrorZone).coerceAtMost(1f)  // 误差区左边界
+        val errorNear = (center - shakeErrorZone).coerceAtLeast(0f) // 误差区右边界
+        Text(
+            text = buildString {
+                appendLine("死区（不识别）: ${fmt(deadNear)} ~ ${fmt(deadFar)}")
+                appendLine("左转头识别区: ${fmt(deadFar)} ~ ${fmt(errorFar)}")
+                appendLine("右转头识别区: ${fmt(errorNear)} ~ ${fmt(deadNear)}")
+                append("误差区（不识别）: < ${fmt(errorNear)} 或 > ${fmt(errorFar)}")
+            },
+            style = MaterialTheme.typography.bodySmall
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = "参考：死区约等于正对镜头 ±5° 内，误差区约等于转头超过 ±35°" +
+                "（由 MediaPipe 规范人脸 3D 模型推导，随手机距离略有变化）",
+            style = MaterialTheme.typography.bodySmall
         )
 
         Spacer(modifier = Modifier.height(24.dp))
